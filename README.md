@@ -194,7 +194,7 @@ make seed
 # PowerShell Equivalent:
 docker compose exec airflow-scheduler python -m simulator.generate_history
 ```
-*Generates 150,000 synthetic orders across 30 batch dates in `data/source_archive/`.*
+*Default small test configuration: generates 150,000 synthetic orders (5,000 rows/day across 30 batch dates, ~360 KB/day) in `data/source_archive/`. For ~1.0 GB/day scale runs, see [Running at Scale](#16-running-at-scale) and [docs/RUN_AT_SCALE.md](docs/RUN_AT_SCALE.md).*
 
 ### Step 4: Access Web Interfaces
 - **Streamlit Dashboard:** [http://localhost:8501](http://localhost:8501)
@@ -293,11 +293,11 @@ Landing (CSV/JSON) -> Bronze (Append Delta) -> Silver (Rules Parsed Delta) -> Go
                                      +--> Quarantine (Invalid Rows Delta)
 ```
 
-- **Bronze Layer (`pipeline/bronze.py`):** Ingests raw CSV orders and JSON customer lines with ingestion metadata (`_ingested_at`, `_source_file`, `_batch_date`).
-- **Silver Layer (`pipeline/silver.py`):** Applies rules from `config/silver_rules.yml`: canonical column aliases, multi-pattern date parsing (`strptime`), and quarantine routing. Corrupt records (invalid format, negative amount, null keys) are isolated to `data/quarantine/`.
-- **Data Quality (`pipeline/dq.py`):** Enforces row count conservation (`silver + quarantine == bronze`), column null limits, and revenue reconciliation (`abs(diff) / raw <= 0.001`) in a single Spark aggregation pass.
-- **Gold Layer (`pipeline/gold.py`):** Materializes business analytics tables: `daily_revenue` (grouped by date and channel) and `customer_revenue` (customer lifetime metrics via broadcast join).
-- **Idempotency:** All table writes use deterministic Delta partitions (`replaceWhere = "_batch_date = 'YYYY-MM-DD'"`). Rerunning any batch date produces identical row counts and revenues.
+- **Bronze Layer (`pipeline/bronze.py`):** Ingests raw CSV orders and JSON customer lines with ingestion metadata (`_ingested_at`, `_source_file`, `_batch_date`), partitioned by `_batch_date`.
+- **Silver Layer (`pipeline/silver.py`) & Profiling (`pipeline/profiling.py`):** Rewritten from driver-memory `toPandas()` to native PySpark (`coalesce(to_date(...))`, `when()` quarantine classification, `dropDuplicates(["order_id"])`, and single-pass Spark profiling). Corrupt records (invalid format, negative amount, null keys) are isolated to `data/quarantine/orders` partitioned by `_batch_date` (with `DeltaTable.delete(...)` clearing stale quarantine rows when a rerun produces 0 quarantined rows).
+- **Data Quality (`pipeline/dq.py`):** Enforces row-count conservation (`silver + quarantine == bronze`) against a trailing 30-day baseline from `pipeline_run_log` (with cold-start fallback when history is absent), column null limits, and revenue reconciliation (`abs(diff) / raw <= 0.001`) in a single Spark aggregation pass.
+- **Gold Layer (`pipeline/gold.py`):** Materializes business analytics tables (`daily_revenue`, `revenue_by_channel`, `customer_summary` via broadcast join), partitioned by `_batch_date`.
+- **Idempotency:** All Bronze, Silver, Quarantine, and Gold Delta writes use `.partitionBy("_batch_date")` with `replaceWhere = "_batch_date = 'YYYY-MM-DD'"` (no `coalesce(1)`). Rerunning any batch date replaces that partition atomically.
 
 ---
 
@@ -353,7 +353,16 @@ Ops DB Incident -> Read-Only Tools (<=8) -> LLM Diagnosis -> Citation Validation
 | `SMTP_PORT` | `1025` | SMTP sink port (Mailpit web UI on port `8025`) |
 | `ALERT_EMAIL_TO` | `engineer@example.com` | On-call engineer recipient email address |
 | `ALERT_EMAIL_FROM` | `pipeline-sentinel@example.com` | Notification sender address |
-| `ORDERS_PER_DAY` | `5000` | Batch size generated during historical seeding |
+| `ORDERS_PER_DAY` | `5000` | Small test default batch size generated during historical seeding |
+| `SPARK_MASTER` | `local[4]` | Spark master URL (set `external` for cluster `spark-submit`) |
+| `SPARK_DRIVER_MEMORY` | `2g` (`4g` in Compose) | Spark driver JVM heap size |
+| `SPARK_EXECUTOR_MEMORY` | `2g` | Spark executor JVM memory |
+| `SPARK_SHUFFLE_PARTITIONS` | `4` (`16` in Compose) | Number of partitions for Spark shuffle operations |
+| `SPARK_DEFAULT_PARALLELISM` | `4` | Default Spark task parallelism |
+| `SPARK_MAX_PARTITION_BYTES` | `134217728` | Max input bytes per partition (`128 MB`) |
+| `DATA_BASE_DIR` | `<repo>/data` (`/opt/airflow/data` in Compose) | Base path for landing, Delta layers, quarantine, and benchmarks |
+| `TASK_EXECUTION_TIMEOUT_MINUTES` | `5` (`30` in Compose) | Per-task timeout override for `orders_medallion_daily` |
+| `DAGRUN_TIMEOUT_MINUTES` | `15` (`90` in Compose) | Full DAG run timeout override for `orders_medallion_daily` |
 
 ---
 
@@ -380,10 +389,11 @@ pipeline-sentinel/
 │   ├── logging_config.py      # Section 5A structured logging & OpsDbLogHandler
 │   ├── spark_session.py       # Performance-tuned PySpark session factory
 │   ├── bronze.py              # Raw ingestion into Bronze Delta table
-│   ├── silver.py              # Rules-driven transformation & quarantine routing
-│   ├── profiling.py           # Column profiler & ambiguity metric calculation
-│   ├── dq.py                  # Single-pass Data Quality checks
+│   ├── silver.py              # Native PySpark rules transformation & quarantine routing
+│   ├── profiling.py           # Single-pass Spark column profiler & ambiguity calculation
+│   ├── dq.py                  # Single-pass Data Quality checks & trailing 30-day baseline
 │   ├── gold.py                # Business metric aggregations (daily & customer revenue)
+│   ├── backfill.py            # Date-range backfill runner with per-batch CSV timings
 │   ├── observability.py       # Incident recording & run logging callbacks
 │   └── errors.py              # Custom actionable exceptions
 ├── config/
@@ -392,9 +402,9 @@ pipeline-sentinel/
 │   ├── guardrails.yml         # Security guardrail boundaries
 │   └── lineage.yml            # Downstream dependency impact map
 ├── simulator/
-│   ├── generate_history.py    # 30-day historical synthetic data generator
-│   ├── failures.py            # Failure injection transformations
-│   └── publish_batch.py       # Batch publisher to data/landing/
+│   ├── generate_history.py    # Chunked synthetic generator (--orders-per-day, --days, --duplicate-rate, --missing-day-rate)
+│   ├── failures.py            # In-memory & streaming failure injection transformations
+│   └── publish_batch.py       # Streaming batch publisher to data/landing/
 ├── responder/
 │   ├── schemas.py             # TOOL_NAMES and Pydantic diagnosis schemas
 │   ├── redact.py              # PII and secret sanitizer
@@ -424,8 +434,8 @@ pipeline-sentinel/
 │       ├── delta_reader.py    # Direct Delta Lake reader without Spark
 │       └── ui_components.py   # State pills & Graphviz DOT generator
 ├── ops/sql/                   # Schema migrations & read-only role definitions
-├── tests/                     # 49 unit tests covering all guardrails and adapters
-├── docs/                      # Architecture, Decisions, Runbook, Verification logs
+├── tests/                     # Unit tests, Spark integration tests & tests/benchmark_engines.py
+├── docs/                      # Architecture, Decisions, Runbook, RUN_AT_SCALE.md, Verification logs
 └── .github/workflows/ci.yml   # Automated lint and test CI workflow
 ```
 
@@ -448,12 +458,76 @@ pipeline-sentinel/
 
 ---
 
-## 15. Limitations & Future Scope
+## 15. Scale and Performance
 
-### Current MVP Limitations
-- **Local-Mode Spark:** Uses containerized local Spark (`local[4]`) rather than a multi-node Spark cluster.
-- **Synthetic Data Feeds:** Ingestion is simulated from local CSV/JSON files rather than production Kafka streams or cloud storage buckets.
-- **Constrained Patch Grammar:** The agent can only propose `append_unique` edits to `config/silver_rules.yml`. It cannot modify Python code directly.
+All measurements below were recorded on **synthetic data** inside **Docker** using **Spark local mode on a single machine** (`local[4]`, `4g` driver memory, `16` shuffle partitions, all env-configurable). Earlier small-scale runs (`5,000`-row and `10,000`-row batches) also pass. Multi-day scale runs and engine comparisons are **not measured**.
+
+### Measured 1.0 GB Batch (`batch_date = 2026-10-01`)
+
+| Metric | Value |
+| :--- | :--- |
+| **Input** | `16,500,000` orders, `1,067,409,221` bytes (`~1.0 GB`) raw CSV from `simulator/generate_history.py` |
+| **Silver Output & Conservation** | `16,417,429` clean rows + `82,571` quarantined (`0.5%`); `16,417,429 + 82,571 = 16,500,000` (exact) |
+| **Revenue Reconciliation** | `raw 4,198,060,584.91 = silver 4,186,369,985.11 + quarantine 11,690,599.80` (`rel_diff = 0.000000`, threshold `0.001`) |
+| **Peak RSS / Cluster Throughput** | `not measured` |
+
+### Run A vs. Run B Timing Comparison (Same Code & Same `2026-10-01` Batch)
+
+| Stage | Run A: Airflow DAG (manual, 7/7 success) | Run B: Backfill Runner (`pipeline/backfill.py`) |
+| :--- | :--- | :--- |
+| `bronze_ingest` | `186.9 s` | `173.9 s` |
+| `silver_transform` | `280.9 s` | `213.3 s` |
+| `data_quality_checks` | `108.5 s` | `57.1 s` |
+| `gold_build` | `194.4 s` | `46.3 s` |
+| `freshness_check` | `22.7 s` | `n/a` |
+| `resolve_incidents` | `0.6 s` | `n/a` |
+| **Four Spark Stages Total** | `~770.7 s` (`~12.8 min`) | `~490.6 s` (`~8.2 min`) |
+| **Total Wall Clock** | `~13.6 min` | `690.8 s` (including landing-file publish step) |
+
+*Note: Both runs used the same code. Gold and DQ were slower in the Airflow run; the cause was not investigated.*
+
+---
+
+## 16. Running at Scale
+
+Full prerequisites, disk-space checks, smoke tests, and Spark UI (`localhost:4040`) steps are documented in [docs/RUN_AT_SCALE.md](docs/RUN_AT_SCALE.md):
+
+```powershell
+# 1. Generate 1 day at ~1.0 GB (16.5M orders)
+docker compose exec airflow-scheduler python -m simulator.generate_history --days 1 --orders-per-day 16500000 --start-date 2026-10-01
+
+# 2. Run one batch end-to-end with stage timings
+docker compose exec airflow-scheduler python -m pipeline.backfill --start-date 2026-10-01 --end-date 2026-10-01 --publish
+
+# 3. Inspect per-batch metrics
+Import-Csv data\benchmark\backfill.csv | Format-Table -AutoSize
+```
+
+---
+
+## 17. Backfill
+
+`pipeline/backfill.py` executes `bronze -> silver -> dq -> gold` sequentially across an inclusive `--start-date` / `--end-date` range and writes per-day timings and row counts to `data/benchmark/backfill.csv`:
+
+```powershell
+docker compose exec airflow-scheduler python -m pipeline.backfill `
+  --start-date 2026-10-01 `
+  --end-date 2026-10-03 `
+  --publish
+```
+
+Optional chunked history generation flags in `simulator/generate_history.py` include `--orders-per-day`, `--days`, `--duplicate-rate`, and `--missing-day-rate`.
+
+---
+
+## 18. Limitations and Next Steps
+
+### Current Limitations
+- **Local Mode Only:** Validated only in containerized local Spark (`local[4]`); no multi-node cluster run has been executed.
+- **Code-Defined Tables:** Pipeline table names and schemas (`orders`, `customers`, Gold marts) are still defined in Python modules rather than driven by a config file.
+- **Unfinished Engine Benchmark:** The multi-scale engine benchmark (`tests/benchmark_engines.py`, PySpark vs. Pandas vs. DuckDB) has not been completed at 10M–30M scale (at-scale engine comparison results are `not measured`; a known PySpark `round` shadowing issue in `tests/benchmark_engines.py` was noted and fixed prior to full-scale runs, with only `1,000`/`10,000`-row smoke checks run).
+- **Pre-Scale Agent Metrics:** Reported agent evaluation metrics from earlier runs (`95%`, `~90 s`, `~$0.01`) were not re-measured after the scale changes.
+- **Synthetic Data & Constrained Patch Grammar:** Ingestion uses local synthetic CSV/JSON files, and the agent can only propose `append_unique` edits to `config/silver_rules.yml`.
 
 ### Future Scope
 - **Evaluation Framework:** Implement systematic agent evaluation using [DeepEval](https://github.com/confident-ai/deepeval) to measure hallucination rates, citation accuracy, and policy compliance across 100+ synthetic incident benchmarks.

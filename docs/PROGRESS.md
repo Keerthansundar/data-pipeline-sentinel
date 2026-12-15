@@ -4,8 +4,26 @@
  
 Healed (a human merges and reruns): **date format drift** and **single-column rename**. Everything else escalates by design. `auth_error` and `missing_file` have not been run on purpose. Everything marked **Verified** is backed by real command output, Mailpit emails, GitHub pages or Airflow/Streamlit screenshots from live runs. Anything not re-checked is marked **Not re-verified**.
  
-Last updated: 2026-11-24.
- 
+Last updated: 2026-12-15.
+
+---
+
+## Scale Work & Measured 1.0 GB Batch Results (local mode, single machine, synthetic data)
+
+- **Code changes verified against repo:**
+  1. `pipeline/silver.py` and `pipeline/profiling.py` rewritten from `toPandas()` to native PySpark (`coalesce(to_date(...))`, `when()` quarantine split, `dropDuplicates(["order_id"])`, single-pass Spark profiling; `_profile_pandas` kept only for small `pdf=` unit tests).
+  2. `.coalesce(1)` removed from Bronze, Silver, Quarantine, and Gold writes; Delta outputs partitioned by `_batch_date` with `replaceWhere` idempotency; stale quarantine rows deleted via `DeltaTable.delete(...)` when `rows_quarantined == 0`.
+  3. Spark, storage, and timeout settings externalized via env vars (`SPARK_MASTER`, `SPARK_DRIVER_MEMORY`, `SPARK_EXECUTOR_MEMORY`, `SPARK_SHUFFLE_PARTITIONS`, `DATA_BASE_DIR`, `TASK_EXECUTION_TIMEOUT_MINUTES`, `DAGRUN_TIMEOUT_MINUTES`).
+  4. `pipeline/dq.py` row-count check uses a trailing 30-day baseline from `pipeline_run_log` (`pipeline/observability.py::get_trailing_avg_rows_in`) with cold-start fallback (`config/dq_rules.yml`).
+  5. Added `pipeline/backfill.py`, `tests/benchmark_engines.py`, `docs/RUN_AT_SCALE.md`, and chunked generation flags in `simulator/generate_history.py` (`--orders-per-day`, `--days`, `--duplicate-rate`, `--missing-day-rate`) plus streaming `simulator/failures.py`.
+- **1.0 GB single-batch measurement (`batch_date = 2026-10-01`, Spark `local[4]`, `4g` driver memory, `16` shuffle partitions):**
+  - Input: `16,500,000` orders, `1,067,409,221` bytes (`~1.0 GB`) raw CSV.
+  - Silver: `16,417,429` clean + `82,571` quarantined (`0.5%`); conservation exact (`16,417,429 + 82,571 = 16,500,000`).
+  - Revenue reconciliation: `raw 4,198,060,584.91 = silver 4,186,369,985.11 + quarantine 11,690,599.80` (`rel_diff = 0.000000`, threshold `0.001`).
+  - **Run A (Airflow DAG, manual, 7/7 success, ~13.6 min wall clock):** `bronze_ingest 186.9 s`, `silver_transform 280.9 s`, `data_quality_checks 108.5 s`, `gold_build 194.4 s`, `freshness_check 22.7 s`, `resolve_incidents 0.6 s` (four Spark stages total `~770.7 s` / `~12.8 min`).
+  - **Run B (`pipeline/backfill.py`, same batch):** `bronze 173.9 s`, `silver 213.3 s`, `DQ 57.1 s`, `gold 46.3 s` (four Spark stages total `~490.6 s` / `~8.2 min`; `690.8 s` including landing-file publish). Gold and DQ were slower in the Airflow run on the same code; cause not investigated.
+  - Multi-day 1 GB backfill, cluster run, and 10M–30M PySpark vs. Pandas vs. DuckDB benchmark: **not measured**. Earlier small-scale runs (`5,000`-row and `10,000`-row batches) pass. Agent metrics (`95%`, `~90 s`, `~$0.01`) are from earlier runs and were not re-measured after scale changes.
+
 ---
  
 ## Verified Results (live runs)
@@ -117,7 +135,7 @@ Recent commits (local; confirm with `git --no-pager log --oneline` and `git stat
 - **Two audit rows per incident** (agent row `PENDING`, DAG row `SENT`). Dashboard counts and any per-incident metrics must account for it.
 - **Dashboard:** donut and other charts blank in an earlier check, stale red banner on the successful 10-07 run, flat Daily Revenue bars, Pipeline Health unchecked. Left alone.
 - **Stray batch 2026-11-01** in Gold (copy of 10-01) inflates dashboard totals. `tests/cleanup_batch.py` must not be run until its dry-run option has been read.
-- **Airflow logs** label INFO as ERROR (logger writes to stderr). About 8 minutes per 5,000-row batch.
+- **Airflow logs** label INFO as ERROR (logger writes to stderr). Earlier small test runs took about 8 minutes per 5,000-row batch (before scale tuning).
 - **Pytest:** the `spark` marker is unregistered (warning). Spark tests run in the container (about 8 minutes). The last Spark suite run (1 passed, 8:55) happened **before** the final `dq.py` change that reads aliases from `silver_rules.yml`; rerun it. `test_fail_safe_escalation_routing` re-implements routing logic instead of calling `_route_outcome`.
 - **Agent loop limit** is checked per model turn, so more than 8 tool calls can be logged.
 - **Test files:** `tests/manual_github_smoke.py` and `tests/manual_inspect_bronze.py` are manual helpers, not part of the suite.

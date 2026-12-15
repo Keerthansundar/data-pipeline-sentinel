@@ -159,7 +159,8 @@ def run_duckdb_pipeline(csv_path: Path, out_dir: Path) -> dict[str, Any]:
 
 def run_pyspark_pipeline(csv_path: Path, out_dir: Path) -> dict[str, Any]:
     """Run Bronze -> Silver -> Gold aggregation in native PySpark + Delta."""
-    from pyspark.sql.functions import coalesce, col, count, lit, round, to_date, trim
+    from pyspark.sql.functions import coalesce, col, count, lit, to_date, trim
+    from pyspark.sql.functions import round as spark_round
     from pyspark.sql.functions import sum as spark_sum
 
     from pipeline.spark_session import get_spark_session
@@ -196,11 +197,11 @@ def run_pyspark_pipeline(csv_path: Path, out_dir: Path) -> dict[str, Any]:
     s_cnt = int(s_df.count())
 
     daily = s_df.groupBy("order_date").agg(
-        round(spark_sum("amount"), 2).alias("total_revenue"),
+        spark_round(spark_sum("amount"), 2).alias("total_revenue"),
         count("order_id").alias("order_count"),
     )
     by_channel = s_df.groupBy("channel").agg(
-        round(spark_sum("amount"), 2).alias("channel_revenue"),
+        spark_round(spark_sum("amount"), 2).alias("channel_revenue"),
         count("order_id").alias("order_count"),
     )
     daily.write.format("delta").mode("overwrite").save(str(out_dir / "spark_daily"))
@@ -224,8 +225,16 @@ def run_pyspark_pipeline(csv_path: Path, out_dir: Path) -> dict[str, Any]:
     }
 
 
+def _ensure_pylibs_on_path() -> None:
+    """Include persistent DATA_BASE_DIR/pylibs (if present) on sys.path for optional packages like duckdb."""
+    pylibs_dir = get_data_base_dir() / "pylibs"
+    if pylibs_dir.is_dir() and str(pylibs_dir) not in sys.path:
+        sys.path.insert(0, str(pylibs_dir))
+
+
 def _run_worker(engine: str, csv_path: Path, out_dir: Path) -> None:
     """Execute one engine inside an isolated subprocess and print a JSON result line."""
+    _ensure_pylibs_on_path()
     try:
         if engine == "pandas":
             res = run_pandas_pipeline(csv_path, out_dir)

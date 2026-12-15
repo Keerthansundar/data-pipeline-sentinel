@@ -1,0 +1,2 @@
+batch_date,status,rows_in,rows_out,rows_quarantined,total_revenue,bronze_sec,silver_sec,dq_sec,gold_sec,total_sec,peak_rss_mb,error
+2026-10-01,SUCCESS,16500000,16417429,82571,4186369985.11,174.01,213.41,57.13,46.36,690.82,62.52,
