@@ -38,6 +38,14 @@ x-airflow-common: &airflow-common
     ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-engineer@example.com}
     ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-pipeline-sentinel@example.com}
     SPARK_LOCAL_IP: 127.0.0.1
+    SPARK_MASTER: ${SPARK_MASTER:-local[4]}
+    SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-4g}
+    SPARK_EXECUTOR_MEMORY: ${SPARK_EXECUTOR_MEMORY:-2g}
+    SPARK_SHUFFLE_PARTITIONS: ${SPARK_SHUFFLE_PARTITIONS:-16}
+    SPARK_DEFAULT_PARALLELISM: ${SPARK_DEFAULT_PARALLELISM:-4}
+    DATA_BASE_DIR: ${DATA_BASE_DIR:-/opt/airflow/data}
+    TASK_EXECUTION_TIMEOUT_MINUTES: ${TASK_EXECUTION_TIMEOUT_MINUTES:-30}
+    DAGRUN_TIMEOUT_MINUTES: ${DAGRUN_TIMEOUT_MINUTES:-90}
   volumes:
     - ./dags:/opt/airflow/dags
     - ./pipeline:/opt/airflow/pipeline
@@ -128,6 +136,8 @@ services:
   airflow-scheduler:
     <<: *airflow-common
     command: scheduler
+    ports:
+      - "4040:4040"
     healthcheck:
       test: [ "CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\"" ]
       interval: 10s

@@ -80,8 +80,8 @@ def test_bronze_record_pipeline_run_orders_counts_only():
         mock_cust_df.count.return_value = 386
         mock_cust_df.schema.fields = []
 
-        mock_spark.read.format.return_value.option.return_value.option.return_value.load.return_value.withColumn.return_value.withColumn.return_value.withColumn.return_value.coalesce.return_value.cache.return_value = mock_orders_df
-        mock_spark.read.json.return_value.withColumn.return_value.withColumn.return_value.withColumn.return_value.coalesce.return_value.cache.return_value = mock_cust_df
+        mock_spark.read.format.return_value.option.return_value.option.return_value.load.return_value.withColumn.return_value.withColumn.return_value.withColumn.return_value.cache.return_value = mock_orders_df
+        mock_spark.read.json.return_value.withColumn.return_value.withColumn.return_value.withColumn.return_value.cache.return_value = mock_cust_df
 
         with (
             patch("pipeline.bronze.get_spark_session", return_value=mock_spark),

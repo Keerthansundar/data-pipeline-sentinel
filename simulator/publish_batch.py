@@ -5,9 +5,9 @@ import os
 import shutil
 from pathlib import Path
 
-from pipeline.config import get_project_root
+from pipeline.config import get_data_base_dir
 from pipeline.logging_config import get_logger
-from simulator.failures import FailureMode, apply_failure_to_orders
+from simulator.failures import FailureMode, stream_failure_to_orders_file
 
 logger = get_logger(__name__)
 
@@ -64,11 +64,11 @@ def publish_batch(
         landing_dir: Landing directory. Defaults to data/landing.
     """
     mode = FailureMode(failure) if isinstance(failure, str) else failure
-    root = get_project_root()
+    data_dir = get_data_base_dir()
     if archive_dir is None:
-        archive_dir = root / "data" / "source_archive"
+        archive_dir = data_dir / "source_archive"
     if landing_dir is None:
-        landing_dir = root / "data" / "landing"
+        landing_dir = data_dir / "landing"
 
     landing_dir.mkdir(parents=True, exist_ok=True)
 
@@ -100,14 +100,8 @@ def publish_batch(
             "Please run 'make seed' first."
         )
 
-    # 1. Transform and write orders CSV
-    with open(src_orders, encoding="utf-8") as f:
-        raw_orders_content = f.read()
-
-    transformed_orders = apply_failure_to_orders(raw_orders_content, mode)
-
-    with open(dest_orders, "w", encoding="utf-8") as f:
-        f.write(transformed_orders)
+    # 1. Stream-transform and write orders CSV (constant memory for 1-2 GB batches)
+    stream_failure_to_orders_file(src_orders, dest_orders, mode)
 
     # 2. Copy customers JSON lines
     shutil.copy2(src_customers, dest_customers)

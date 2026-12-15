@@ -2,14 +2,19 @@
 
 from pyspark.sql import SparkSession
 
+from pipeline.config import get_spark_config
+
 _SPARK_INSTANCE: SparkSession | None = None
 
 
 def get_spark_session(app_name: str = "PipelineSentinel") -> SparkSession:
-    """Create or return a shared local PySpark session with Delta Lake support.
+    """Create or return a shared PySpark session with Delta Lake support.
+
+    Settings (master, driver/executor memory, shuffle partitions, parallelism) are
+    read from environment variables via ``pipeline.config.get_spark_config()``.
 
     Returns:
-        SparkSession configured with Delta Lake catalog, local[4], and 4 partitions.
+        Configured SparkSession with Delta Lake catalog and AQE enabled.
     """
     global _SPARK_INSTANCE
     if _SPARK_INSTANCE is not None:
@@ -19,14 +24,20 @@ def get_spark_session(app_name: str = "PipelineSentinel") -> SparkSession:
         except Exception:
             _SPARK_INSTANCE = None
 
+    cfg = get_spark_config()
+    builder = SparkSession.builder.appName(app_name)
+    if cfg["master"].lower() != "external":
+        builder = builder.master(cfg["master"])
+
     builder = (
-        SparkSession.builder.appName(app_name)
-        .master("local[4]")
-        .config("spark.driver.memory", "2g")
-        .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.default.parallelism", "2")
+        builder.config("spark.driver.memory", cfg["driver_memory"])
+        .config("spark.executor.memory", cfg["executor_memory"])
+        .config("spark.sql.shuffle.partitions", cfg["shuffle_partitions"])
+        .config("spark.default.parallelism", cfg["default_parallelism"])
+        .config("spark.sql.files.maxPartitionBytes", cfg["max_partition_bytes"])
         .config("spark.ui.showConsoleProgress", "false")
         .config("spark.sql.adaptive.enabled", "true")
+        .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
         .config("spark.databricks.delta.replaceWhere.dataSkipping", "true")
         .config("spark.databricks.delta.schema.autoMerge.enabled", "true")
         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")

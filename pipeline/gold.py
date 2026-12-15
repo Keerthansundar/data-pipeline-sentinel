@@ -5,7 +5,7 @@ from typing import Any
 
 from pyspark.sql.functions import avg, broadcast, count, round, sum
 
-from pipeline.config import get_project_root
+from pipeline.config import get_data_base_dir
 from pipeline.logging_config import get_logger
 from pipeline.observability import record_pipeline_run
 from pipeline.spark_session import get_spark_session
@@ -29,9 +29,9 @@ def build_gold(
         Summary dict containing status and metrics.
     """
     start_time = datetime.now(UTC)
-    root = get_project_root()
-    silver_dir = root / "data" / "silver"
-    gold_dir = root / "data" / "gold"
+    data_dir = get_data_base_dir()
+    silver_dir = data_dir / "silver"
+    gold_dir = data_dir / "gold"
 
     logger.info("Starting Gold build for batch_date=%s", batch_date)
 
@@ -57,28 +57,25 @@ def build_gold(
             count("order_id").alias("order_count"),
             round(avg("amount"), 2).alias("avg_order_value"),
         )
-        .coalesce(1)
+        .cache()
     )
+    first_rev = daily_rev_df.select("total_revenue").first()
+    total_revenue = first_rev[0] if first_rev else 0.0
     daily_rev_path = gold_dir / "daily_revenue"
     daily_rev_path.mkdir(parents=True, exist_ok=True)
-    daily_rev_df.write.format("delta").mode("overwrite").option(
+    daily_rev_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").option(
         "replaceWhere", f"_batch_date = '{batch_date}'"
     ).save(str(daily_rev_path))
-
-    total_revenue = daily_rev_df.select("total_revenue").first()[0]
+    daily_rev_df.unpersist()
 
     # 2. Gold: revenue_by_channel
-    channel_rev_df = (
-        orders_df.groupBy("_batch_date", "channel")
-        .agg(
-            round(sum("amount"), 2).alias("channel_revenue"),
-            count("order_id").alias("order_count"),
-        )
-        .coalesce(1)
+    channel_rev_df = orders_df.groupBy("_batch_date", "channel").agg(
+        round(sum("amount"), 2).alias("channel_revenue"),
+        count("order_id").alias("order_count"),
     )
     channel_rev_path = gold_dir / "revenue_by_channel"
     channel_rev_path.mkdir(parents=True, exist_ok=True)
-    channel_rev_df.write.format("delta").mode("overwrite").option(
+    channel_rev_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").option(
         "replaceWhere", f"_batch_date = '{batch_date}'"
     ).save(str(channel_rev_path))
 
@@ -97,11 +94,10 @@ def build_gold(
                 round(sum("amount"), 2).alias("customer_revenue"),
                 count("order_id").alias("total_orders"),
             )
-            .coalesce(1)
         )
         cust_summary_path = gold_dir / "customer_summary"
         cust_summary_path.mkdir(parents=True, exist_ok=True)
-        cust_summary_df.write.format("delta").mode("overwrite").option(
+        cust_summary_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").option(
             "replaceWhere", f"_batch_date = '{batch_date}'"
         ).save(str(cust_summary_path))
 

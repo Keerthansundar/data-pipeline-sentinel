@@ -1,6 +1,7 @@
 """Daily medallion pipeline DAG for orders and customers."""
 
 import hashlib
+import os
 import traceback
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -205,7 +206,10 @@ def _run_resolve_incidents_task(**context: Any) -> None:
     logger.info("resolve_incidents completed for batch %s: %d resolved", batch_date, resolved)
 
 
-# Retries and timeouts per Section 5
+# Retries and timeouts per Section 5 (overrideable via env for large-scale batches)
+_TASK_TIMEOUT_MIN = int(os.getenv("TASK_EXECUTION_TIMEOUT_MINUTES", "5" if DEMO_MODE else "60"))
+_DAGRUN_TIMEOUT_MIN = int(os.getenv("DAGRUN_TIMEOUT_MINUTES", "15" if DEMO_MODE else "180"))
+
 default_args = {
     "owner": "airflow",
     "depends_on_past": False,
@@ -213,7 +217,7 @@ default_args = {
     "retry_delay": timedelta(seconds=10) if DEMO_MODE else timedelta(minutes=5),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(seconds=60) if DEMO_MODE else timedelta(minutes=30),
-    "execution_timeout": timedelta(minutes=5) if DEMO_MODE else timedelta(hours=1),
+    "execution_timeout": timedelta(minutes=_TASK_TIMEOUT_MIN),
     "on_failure_callback": on_failure_callback,
 }
 
@@ -223,7 +227,7 @@ with DAG(
     start_date=datetime(2026, 1, 1, tzinfo=UTC),
     schedule="0 1 * * *",
     catchup=False,
-    dagrun_timeout=timedelta(minutes=15) if DEMO_MODE else timedelta(hours=3),
+    dagrun_timeout=timedelta(minutes=_DAGRUN_TIMEOUT_MIN),
     tags=["medallion", "production"],
 ) as dag:
     wait_for_vendor_files = VendorLandingFilesSensor(

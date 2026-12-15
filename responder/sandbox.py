@@ -1,11 +1,12 @@
 """Isolated sandbox verification for proposed patches on failed batches."""
 
+import os
 from typing import Any
 
 import pandas as pd
 from ruamel.yaml import YAML
 
-from pipeline.config import get_project_root
+from pipeline.config import get_data_base_dir, get_project_root
 from pipeline.errors import FormatDriftError, MissingColumnError
 from pipeline.logging_config import get_logger
 from responder.patcher import apply_patch_to_file
@@ -242,13 +243,27 @@ def run_sandbox_verification(
                     "checks": {"no_exception": False},
                 }
 
-            # Attempt loading Bronze landing/source CSV
-            landing_file = root / "data" / "landing" / f"orders_{batch_date}.csv"
-            archive_file = root / "data" / "source_archive" / f"orders_{batch_date}.csv"
+            # Attempt loading Bronze landing/source CSV (cap rows if file is multi-hundred MB)
+            data_dir = get_data_base_dir()
+            landing_file = data_dir / "landing" / f"orders_{batch_date}.csv"
+            archive_file = data_dir / "source_archive" / f"orders_{batch_date}.csv"
             src_file = landing_file if landing_file.exists() else archive_file
 
             if src_file.exists():
-                bronze_pdf = pd.read_csv(src_file, dtype=str)
+                max_bytes = int(os.getenv("MAX_SANDBOX_CSV_BYTES", str(100 * 1024 * 1024)))
+                sample_rows = int(os.getenv("MAX_SANDBOX_SAMPLE_ROWS", "200000"))
+                file_bytes = src_file.stat().st_size
+                if file_bytes > max_bytes:
+                    logger.warning(
+                        "Sandbox source CSV %s (%d bytes) exceeds %d-byte cap; sampling first %d rows",
+                        src_file.name,
+                        file_bytes,
+                        max_bytes,
+                        sample_rows,
+                    )
+                    bronze_pdf = pd.read_csv(src_file, dtype=str, nrows=sample_rows)
+                else:
+                    bronze_pdf = pd.read_csv(src_file, dtype=str)
                 bronze_pdf["_batch_date"] = batch_date
             else:
                 return {

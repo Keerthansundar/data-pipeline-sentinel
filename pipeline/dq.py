@@ -4,10 +4,14 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pipeline.column_resolve import candidate_columns
-from pipeline.config import get_project_root, load_yaml_config
+from pipeline.config import get_data_base_dir, load_yaml_config
 from pipeline.errors import DataQualityError
 from pipeline.logging_config import get_logger
-from pipeline.observability import record_dq_result, record_pipeline_run
+from pipeline.observability import (
+    get_trailing_avg_rows_in,
+    record_dq_result,
+    record_pipeline_run,
+)
 from pipeline.spark_session import get_spark_session
 
 logger = get_logger(__name__)
@@ -31,10 +35,10 @@ def run_dq_checks(
         Summary dict of DQ check results.
     """
     start_time = datetime.now(UTC)
-    root = get_project_root()
-    bronze_dir = root / "data" / "bronze"
-    silver_dir = root / "data" / "silver"
-    quarantine_dir = root / "data" / "quarantine"
+    data_dir = get_data_base_dir()
+    bronze_dir = data_dir / "bronze"
+    silver_dir = data_dir / "silver"
+    quarantine_dir = data_dir / "quarantine"
 
     logger.info(
         "Starting Data Quality checks: batch_date=%s, rules_file=%s",
@@ -117,8 +121,20 @@ def run_dq_checks(
 
     dq_failures = []
 
-    # Check 1: Row count conservation and tolerance
-    expected_rows = 5000
+    # Check 1: Row count conservation and trailing-window tolerance
+    trailing_window = int(orders_rules.get("trailing_window_days", 30))
+    fallback_expected = int(orders_rules.get("fallback_expected_rows", 5000))
+    trailing_avg = get_trailing_avg_rows_in(batch_date, window_days=trailing_window)
+    if trailing_avg is not None and trailing_avg > 0:
+        expected_rows = int(round(trailing_avg))
+        baseline_source = f"trailing_{trailing_window}d_avg"
+    elif b_count > 0:
+        expected_rows = b_count
+        baseline_source = "cold_start_current_batch"
+    else:
+        expected_rows = fallback_expected
+        baseline_source = "fallback_default"
+
     min_rows = int(expected_rows * (1.0 - row_count_tol))
     max_rows = int(expected_rows * (1.0 + row_count_tol))
     row_count_passed = (s_count + q_count == b_count) and (min_rows <= b_count <= max_rows)
@@ -128,7 +144,7 @@ def run_dq_checks(
         table_name="orders",
         check_name="row_count_conservation",
         observed_value=f"silver={s_count},quarantine={q_count},bronze={b_count}",
-        threshold_value=f"expected_range=[{min_rows}, {max_rows}]",
+        threshold_value=f"expected_range=[{min_rows}, {max_rows}] ({baseline_source})",
         passed=row_count_passed,
         details=f"Conservation check: {s_count} + {q_count} == {b_count}",
     )

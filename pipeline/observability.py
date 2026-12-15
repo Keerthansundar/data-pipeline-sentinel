@@ -269,3 +269,41 @@ def record_dq_result(
                 )
     except Exception as exc:
         logger.warning("Error recording DQ result: %s", exc)
+
+
+def get_trailing_avg_rows_in(batch_date: str, window_days: int = 30) -> float | None:
+    """Compute trailing average rows_in from successful bronze_ingest runs prior to batch_date.
+
+    Returns:
+        Average row count over up to ``window_days`` prior successful batches, or None
+        if the database is unreachable or no prior history exists.
+    """
+    conn = _get_db_connection()
+    if not conn:
+        return None
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT AVG(rows_in)::double precision
+                    FROM (
+                        SELECT DISTINCT ON (batch_date) batch_date, rows_in
+                        FROM pipeline_run_log
+                        WHERE task_id = 'bronze_ingest'
+                          AND status = 'SUCCESS'
+                          AND batch_date < %s
+                          AND rows_in > 0
+                        ORDER BY batch_date DESC, started_at DESC
+                        LIMIT %s
+                    ) recent;
+                    """,
+                    (batch_date, window_days),
+                )
+                row = cur.fetchone()
+                if row and row[0] is not None:
+                    return float(row[0])
+                return None
+    except Exception as exc:
+        logger.warning("Error querying trailing average rows_in: %s", exc)
+        return None

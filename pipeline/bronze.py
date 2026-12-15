@@ -6,7 +6,7 @@ from typing import Any
 
 from pyspark.sql.functions import current_timestamp, lit
 
-from pipeline.config import get_project_root
+from pipeline.config import get_data_base_dir
 from pipeline.errors import AuthError, RetryablePipelineError
 from pipeline.logging_config import get_logger
 from pipeline.observability import record_pipeline_run, record_schema_snapshot
@@ -62,9 +62,9 @@ def ingest_bronze(
         Summary dict containing rows ingested and metadata.
     """
     start_time = datetime.now(UTC)
-    root = get_project_root()
-    landing_dir = root / "data" / "landing"
-    bronze_dir = root / "data" / "bronze"
+    data_dir = get_data_base_dir()
+    landing_dir = data_dir / "landing"
+    bronze_dir = data_dir / "bronze"
 
     orders_file = landing_dir / f"orders_{batch_date}.csv"
     customers_file = landing_dir / f"customers_{batch_date}.json"
@@ -128,16 +128,15 @@ def ingest_bronze(
         .withColumn("_batch_date", lit(batch_date))
         .withColumn("_source_file", lit(orders_file.name))
         .withColumn("_ingested_at", current_timestamp())
-        .coalesce(1)
     ).cache()
 
     orders_count = orders_df.count()
     orders_bronze_path = bronze_dir / "orders"
     orders_bronze_path.mkdir(parents=True, exist_ok=True)
 
-    orders_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").option(
-        "replaceWhere", f"_batch_date = '{batch_date}'"
-    ).save(str(orders_bronze_path))
+    orders_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").option(
+        "mergeSchema", "true"
+    ).option("replaceWhere", f"_batch_date = '{batch_date}'").save(str(orders_bronze_path))
 
     # Snapshot schema
     schema_dict = {f.name: str(f.dataType) for f in orders_df.schema.fields}
@@ -151,16 +150,15 @@ def ingest_bronze(
         .withColumn("_batch_date", lit(batch_date))
         .withColumn("_source_file", lit(customers_file.name))
         .withColumn("_ingested_at", current_timestamp())
-        .coalesce(1)
     ).cache()
 
     customers_count = customers_df.count()
     cust_bronze_path = bronze_dir / "customers"
     cust_bronze_path.mkdir(parents=True, exist_ok=True)
 
-    customers_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").option(
-        "replaceWhere", f"_batch_date = '{batch_date}'"
-    ).save(str(cust_bronze_path))
+    customers_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").option(
+        "mergeSchema", "true"
+    ).option("replaceWhere", f"_batch_date = '{batch_date}'").save(str(cust_bronze_path))
 
     cust_schema_dict = {f.name: str(f.dataType) for f in customers_df.schema.fields}
     record_schema_snapshot(batch_date, "bronze.customers", cust_schema_dict)

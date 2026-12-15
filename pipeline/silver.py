@@ -3,10 +3,7 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from pyspark.sql.functions import col, lit, when
-from pyspark.sql.types import DoubleType, StringType, StructField, StructType
-
-from pipeline.config import get_project_root, load_yaml_config
+from pipeline.config import get_data_base_dir, load_yaml_config
 from pipeline.errors import FormatDriftError, MissingColumnError
 from pipeline.logging_config import get_logger
 from pipeline.observability import record_pipeline_run
@@ -15,6 +12,24 @@ from pipeline.spark_session import get_spark_session
 
 logger = get_logger(__name__)
 
+_STRPTIME_TO_SPARK = (
+    ("%Y", "yyyy"),
+    ("%y", "yy"),
+    ("%m", "MM"),
+    ("%d", "dd"),
+    ("%H", "HH"),
+    ("%M", "mm"),
+    ("%S", "ss"),
+)
+
+
+def strptime_to_spark_format(fmt: str) -> str:
+    """Convert Python strptime date format string to Spark DateTimeFormatter pattern."""
+    out = fmt
+    for py_tok, spark_tok in _STRPTIME_TO_SPARK:
+        out = out.replace(py_tok, spark_tok)
+    return out
+
 
 def transform_silver(
     batch_date: str,
@@ -22,7 +37,7 @@ def transform_silver(
     task_id: str = "silver_transform",
     rules_file_path: str = "config/silver_rules.yml",
 ) -> dict[str, Any]:
-    """Transform Bronze data to Silver applying silver_rules.yml.
+    """Transform Bronze data to Silver in native PySpark applying silver_rules.yml.
 
     Args:
         batch_date: Batch date string in YYYY-MM-DD format.
@@ -31,13 +46,13 @@ def transform_silver(
         rules_file_path: Relative path to silver rules YAML.
 
     Returns:
-        Summary dict containing rows out and rows quarantined.
+        Summary dict containing rows in, rows out, rows quarantined, and duration.
     """
     start_time = datetime.now(UTC)
-    root = get_project_root()
-    bronze_dir = root / "data" / "bronze"
-    silver_dir = root / "data" / "silver"
-    quarantine_dir = root / "data" / "quarantine"
+    data_dir = get_data_base_dir()
+    bronze_dir = data_dir / "bronze"
+    silver_dir = data_dir / "silver"
+    quarantine_dir = data_dir / "quarantine"
 
     logger.info(
         "Starting Silver transform: batch_date=%s, rules_file=%s",
@@ -52,6 +67,20 @@ def transform_silver(
     accepted_formats = orders_rules.get("date_formats", {}).get("order_date", ["%Y-%m-%d"])
     max_unparseable_ratio = float(orders_rules.get("max_unparseable_ratio", 0.01))
 
+    from pyspark.sql.functions import (
+        coalesce,
+        col,
+        count,
+        date_format,
+        lit,
+        to_date,
+        trim,
+        when,
+    )
+    from pyspark.sql.functions import (
+        sum as spark_sum,
+    )
+
     spark = get_spark_session("SilverTransform")
     bronze_orders_path = bronze_dir / "orders"
     bronze_cust_path = bronze_dir / "customers"
@@ -62,28 +91,38 @@ def transform_silver(
     orders_df = (
         spark.read.format("delta")
         .load(str(bronze_orders_path))
-        .filter(f"_batch_date = '{batch_date}'")
-    )
+        .filter(col("_batch_date") == batch_date)
+    ).cache()
 
-    # 1. Convert to pandas for robust checking, parsing, and quarantine splitting
-    pdf = orders_df.toPandas()
-    rows_in = len(pdf)
-    data_cols = [c for c in pdf.columns if not c.startswith("_")]
-    populated_cols = [c for c in data_cols if pdf[c].notna().sum() > 0]
+    # 1. Single-pass row count and populated column detection (no toPandas)
+    data_cols = [c for c in orders_df.columns if not c.startswith("_")]
+    count_exprs = [count("*").alias("__rows_in")] + [
+        spark_sum(
+            when(
+                col(c).isNotNull() & ~trim(col(c).cast("string")).isin("", "None", "nan"),
+                1,
+            ).otherwise(0)
+        ).alias(f"__nn_{c}")
+        for c in data_cols
+    ]
+    counts_row = orders_df.agg(*count_exprs).collect()[0]
+    rows_in = int(counts_row["__rows_in"] or 0)
+    populated_cols = [c for c in data_cols if int(counts_row[f"__nn_{c}"] or 0) > 0]
 
     # Check required columns and apply aliases
     for req_col in required_cols:
-        is_missing = (req_col not in pdf.columns) or (pdf[req_col].notna().sum() == 0)
+        is_missing = (req_col not in orders_df.columns) or (req_col not in populated_cols)
         if is_missing:
             col_aliases = aliases.get(req_col, [])
             mapped = False
             for alias in col_aliases:
-                if alias in pdf.columns and pdf[alias].notna().sum() > 0:
+                if alias in orders_df.columns and alias in populated_cols:
                     logger.info("Applying column alias: %s -> %s", alias, req_col)
-                    pdf[req_col] = pdf[alias]
+                    orders_df = orders_df.withColumn(req_col, col(alias))
                     mapped = True
                     break
             if not mapped:
+                orders_df.unpersist()
                 msg = f"Missing required column '{req_col}'; found columns: {populated_cols}"
                 logger.error(msg)
                 record_pipeline_run(
@@ -98,43 +137,38 @@ def transform_silver(
                 )
                 raise MissingColumnError(missing_column=req_col, available_columns=populated_cols)
 
-    # 2. Fast vectorized date parsing and format drift check
-    import pandas as pd
-
-    date_series = pdf["order_date"].astype(str).str.strip()
-    parsed_s = pd.Series(pd.NaT, index=pdf.index, dtype="datetime64[ns]")
-
-    for fmt in accepted_formats:
-        remaining = parsed_s.isna() & ~date_series.isin(["", "None", "nan"])
-        if not remaining.any():
-            break
-        parsed_s[remaining] = pd.to_datetime(date_series[remaining], format=fmt, errors="coerce")
-
-    parse_success = parsed_s.notna()
-    parsed_dates = parsed_s.dt.strftime("%Y-%m-%d").where(parse_success, None)
-
-    total_valid_date_targets = len(pdf)
-    unparseable_mask = ~parse_success
-    unparseable_count = int(unparseable_mask.sum())
-    unparseable_ratio = (
-        float(unparseable_count / total_valid_date_targets) if total_valid_date_targets > 0 else 0.0
+    # 2. Native PySpark date parsing and format drift check
+    date_str_col = trim(col("order_date").cast("string"))
+    valid_input_date = col("order_date").isNotNull() & ~date_str_col.isin("", "None", "nan")
+    spark_formats = [strptime_to_spark_format(fmt) for fmt in accepted_formats]
+    parsed_date_col = coalesce(
+        *[when(valid_input_date, to_date(date_str_col, s_fmt)) for s_fmt in spark_formats]
     )
 
-    bad_samples = [
-        str(v)
-        for v in pdf.loc[unparseable_mask, "order_date"].dropna().unique()
-        if str(v).strip() not in ("", "None", "nan")
-    ][:5]
+    unparseable_cond = parsed_date_col.isNull()
+    unparseable_count = int(
+        orders_df.agg(spark_sum(when(unparseable_cond, 1).otherwise(0))).collect()[0][0] or 0
+    )
+    unparseable_ratio = float(unparseable_count / rows_in) if rows_in > 0 else 0.0
 
     logger.info(
         "Date parsing results for column 'order_date': total=%d, unparseable=%d (%.2f%%), accepted_formats=%s",
-        total_valid_date_targets,
+        rows_in,
         unparseable_count,
         unparseable_ratio * 100,
         accepted_formats,
     )
 
     if unparseable_ratio > max_unparseable_ratio:
+        sample_rows = (
+            orders_df.filter(unparseable_cond & valid_input_date)
+            .select(date_str_col.alias("bad_val"))
+            .distinct()
+            .limit(5)
+            .collect()
+        )
+        bad_samples = [str(r["bad_val"]) for r in sample_rows]
+        orders_df.unpersist()
         msg = (
             f"unparseable date ratio {unparseable_ratio:.2%} exceeds max {max_unparseable_ratio:.2%} "
             f"(column=order_date, accepted_formats={accepted_formats}, sample_bad_values={bad_samples})"
@@ -159,118 +193,104 @@ def transform_silver(
             message=msg,
         )
 
-    # 3. Fast Vectorized Quarantine Classification
-    pdf["_parsed_order_date"] = parsed_dates
-    reasons = pd.Series(None, index=pdf.index, dtype=object)
+    # 3. Native PySpark Quarantine Classification (high priority overwrites low)
+    amt_str = trim(col("amount").cast("string"))
+    amt_num = col("amount").cast("double")
+    amt_invalid = col("amount").isNotNull() & ~amt_str.isin("", "None", "nan") & amt_num.isNull()
 
-    # Low priority: unparseable date
-    reasons.loc[unparseable_mask] = "unparseable_date"
-
-    # Medium priority: invalid or negative amount
-    amt_num = pd.to_numeric(pdf["amount"], errors="coerce")
-    reasons.loc[amt_num.isna() & pdf["amount"].notna()] = "invalid_amount_format"
-    reasons.loc[amt_num < 0] = "negative_amount"
-
-    # High priority: null keys
-    null_cust = pdf["customer_id"].isna() | pdf["customer_id"].astype(str).str.strip().isin(
-        ["", "None", "nan"]
+    null_cust = col("customer_id").isNull() | trim(col("customer_id").cast("string")).isin(
+        "", "None", "nan"
     )
-    reasons.loc[null_cust] = "null_key:customer_id"
-
-    null_order = pdf["order_id"].isna() | pdf["order_id"].astype(str).str.strip().isin(
-        ["", "None", "nan"]
+    null_order = col("order_id").isNull() | trim(col("order_id").cast("string")).isin(
+        "", "None", "nan"
     )
-    reasons.loc[null_order] = "null_key:order_id"
 
-    pdf["_quarantine_reason"] = reasons
-    quarantined_pdf = pdf[reasons.notna()].copy()
-    silver_pdf = pdf[reasons.isna()].copy()
+    reason_col = (
+        when(null_order, lit("null_key:order_id"))
+        .when(null_cust, lit("null_key:customer_id"))
+        .when(amt_num < 0, lit("negative_amount"))
+        .when(amt_invalid, lit("invalid_amount_format"))
+        .when(unparseable_cond, lit("unparseable_date"))
+        .otherwise(lit(None).cast("string"))
+    )
 
-    # Deduplicate silver on order_id
-    silver_pdf = silver_pdf.drop_duplicates(subset=["order_id"])
-    silver_pdf["order_date"] = silver_pdf["_parsed_order_date"]
-    silver_pdf["amount"] = pd.to_numeric(silver_pdf["amount"], errors="coerce").fillna(0.0)
-    silver_pdf = silver_pdf.drop(columns=["_parsed_order_date", "_quarantine_reason"])
+    classified_df = (
+        orders_df.withColumn("_quarantine_reason", reason_col)
+        .withColumn("_parsed_order_date", date_format(parsed_date_col, "yyyy-MM-dd"))
+        .cache()
+    )
 
-    # 4. Save Quarantine Delta table
-    rows_quarantined = len(quarantined_pdf)
+    # 4. Save Quarantine Delta table (partitioned by _batch_date, clear stale rows if 0)
+    quarantine_orders_path = quarantine_dir / "orders"
+    q_df = classified_df.filter(col("_quarantine_reason").isNotNull()).select(
+        col("order_id").cast("string").alias("order_id"),
+        col("customer_id").cast("string").alias("customer_id"),
+        col("order_date").cast("string").alias("order_date"),
+        col("amount").cast("string").alias("amount"),
+        col("status").cast("string").alias("status"),
+        col("channel").cast("string").alias("channel"),
+        col("_batch_date").cast("string").alias("_batch_date"),
+        col("_quarantine_reason").cast("string").alias("_quarantine_reason"),
+    )
+    rows_quarantined = int(q_df.count())
+
     if rows_quarantined > 0:
-        quarantine_orders_path = quarantine_dir / "orders"
         quarantine_orders_path.mkdir(parents=True, exist_ok=True)
-        quarantine_schema = StructType(
-            [
-                StructField("order_id", StringType(), True),
-                StructField("customer_id", StringType(), True),
-                StructField("order_date", StringType(), True),
-                StructField("amount", StringType(), True),
-                StructField("status", StringType(), True),
-                StructField("channel", StringType(), True),
-                StructField("_batch_date", StringType(), True),
-                StructField("_quarantine_reason", StringType(), True),
-            ]
-        )
-        q_clean_pdf = quarantined_pdf[
-            [
-                "order_id",
-                "customer_id",
-                "order_date",
-                "amount",
-                "status",
-                "channel",
-                "_batch_date",
-                "_quarantine_reason",
-            ]
-        ].astype(str)
-        q_df = spark.createDataFrame(q_clean_pdf, schema=quarantine_schema).coalesce(1)
-        q_df.write.format("delta").mode("overwrite").option(
+        q_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").option(
             "replaceWhere", f"_batch_date = '{batch_date}'"
         ).save(str(quarantine_orders_path))
+    elif (quarantine_orders_path / "_delta_log").exists():
+        from delta.tables import DeltaTable
 
-    # 5. Save Silver Orders Delta table
-    rows_out = len(silver_pdf)
+        DeltaTable.forPath(spark, str(quarantine_orders_path)).delete(
+            f"_batch_date = '{batch_date}'"
+        )
+
+    # 5. Deduplicate & Save Silver Orders Delta table
     silver_orders_path = silver_dir / "orders"
     silver_orders_path.mkdir(parents=True, exist_ok=True)
-    silver_schema = StructType(
-        [
-            StructField("order_id", StringType(), True),
-            StructField("customer_id", StringType(), True),
-            StructField("order_date", StringType(), True),
-            StructField("amount", DoubleType(), True),
-            StructField("status", StringType(), True),
-            StructField("channel", StringType(), True),
-            StructField("_batch_date", StringType(), True),
-        ]
+    s_df = (
+        classified_df.filter(col("_quarantine_reason").isNull())
+        .dropDuplicates(["order_id"])
+        .select(
+            col("order_id").cast("string").alias("order_id"),
+            col("customer_id").cast("string").alias("customer_id"),
+            col("_parsed_order_date").cast("string").alias("order_date"),
+            coalesce(col("amount").cast("double"), lit(0.0)).alias("amount"),
+            col("status").cast("string").alias("status"),
+            col("channel").cast("string").alias("channel"),
+            col("_batch_date").cast("string").alias("_batch_date"),
+        )
+        .cache()
     )
-    s_df = spark.createDataFrame(silver_pdf, schema=silver_schema).coalesce(1)
-    s_df.write.format("delta").mode("overwrite").option(
+    rows_out = int(s_df.count())
+    s_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").option(
         "replaceWhere", f"_batch_date = '{batch_date}'"
     ).save(str(silver_orders_path))
+    s_df.unpersist()
 
     # 6. Transform and Save Customers Silver (PII Masking)
     if bronze_cust_path.exists():
         cust_df = (
             spark.read.format("delta")
             .load(str(bronze_cust_path))
-            .filter(f"_batch_date = '{batch_date}'")
+            .filter(col("_batch_date") == batch_date)
         )
-        # Email masking: 'e***@example.com'
-        masked_cust_df = (
-            cust_df.withColumn(
-                "email",
-                when(col("email").isNotNull(), lit("[REDACTED_PII]")).otherwise(None),
-            )
-            .dropDuplicates(["customer_id"])
-            .coalesce(1)
-        )
+        masked_cust_df = cust_df.withColumn(
+            "email",
+            when(col("email").isNotNull(), lit("[REDACTED_PII]")).otherwise(None),
+        ).dropDuplicates(["customer_id"])
 
         silver_cust_path = silver_dir / "customers"
         silver_cust_path.mkdir(parents=True, exist_ok=True)
-        masked_cust_df.write.format("delta").mode("overwrite").option(
+        masked_cust_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").option(
             "replaceWhere", f"_batch_date = '{batch_date}'"
         ).save(str(silver_cust_path))
 
-    # 7. Compute Column Profiles (reusing in-memory DataFrame)
-    profile_batch(batch_date, pdf=pdf)
+    # 7. Compute Column Profiles natively in Spark using cached Bronze DF
+    profile_batch(batch_date, spark_df=orders_df)
+    classified_df.unpersist()
+    orders_df.unpersist()
 
     end_time = datetime.now(UTC)
     duration_s = (end_time - start_time).total_seconds()
